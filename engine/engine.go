@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,6 +31,21 @@ type cnode struct {
 	weights map[string]*expr.Program
 	dims    []string // sorted weight names
 	effects []effect // sorted by fact
+	inputs  []string // facts read by applies_when and weights
+}
+
+// The scorer only sees weight dimensions. Edges and effects are evaluated
+// separately on each path, so they do not affect reuse of the node score.
+func (cn *cnode) inputFacts() []string {
+	var facts []string
+	if cn.applies != nil {
+		facts = cn.applies.FactNames()
+	}
+	for _, d := range cn.dims {
+		facts = append(facts, cn.weights[d].FactNames()...)
+	}
+	slices.Sort(facts)
+	return slices.Compact(facts)
 }
 
 type cedge struct {
@@ -188,6 +204,11 @@ func Compile(doc *graph.Document) (*Engine, error) {
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
+	if e.hasEffects {
+		for _, cn := range e.nodes {
+			cn.inputs = cn.inputFacts()
+		}
+	}
 	return e, nil
 }
 
@@ -239,6 +260,9 @@ func (e *Engine) WithWeightSet(ws *graph.WeightSet) (*Engine, error) {
 				continue
 			}
 			ncn.weights[d] = p
+		}
+		if e.hasEffects {
+			ncn.inputs = ncn.inputFacts()
 		}
 		e2.nodes[id] = &ncn
 	}
@@ -331,7 +355,8 @@ type nodeEval struct {
 
 // evalNode checks applies_when and scores the node against vars. The min-score
 // cut is applied by the caller, after boosts.
-func (e *Engine) evalNode(cn *cnode, vars map[string]any) nodeEval {
+// Only the initial evaluation needs a weight breakdown for the trace.
+func (e *Engine) evalNode(cn *cnode, vars map[string]any, traceWeights bool) nodeEval {
 	if cn.applies != nil {
 		ok, err := cn.applies.EvalBool(vars)
 		if err != nil {
@@ -341,17 +366,29 @@ func (e *Engine) evalNode(cn *cnode, vars map[string]any) nodeEval {
 			return nodeEval{outcome: trace.NotApplicable}
 		}
 	}
-	dims := make(map[string]any, len(e.allDims))
-	ws := make(map[string]float64, len(cn.dims))
+	var dims map[string]any
+	if e.scorer != nil {
+		dims = make(map[string]any, len(e.allDims))
+	}
+	var ws map[string]float64
+	if traceWeights {
+		ws = make(map[string]float64, len(cn.dims))
+	}
+	var s float64
 	for _, d := range cn.dims {
 		v, err := cn.weights[d].EvalNumber(vars)
 		if err != nil {
 			return nodeEval{outcome: trace.Error, err: fmt.Sprintf("weight %q: %v", d, err)}
 		}
-		dims[d] = v
-		ws[d] = v
+		if traceWeights {
+			ws[d] = v
+		}
+		if e.scorer != nil {
+			dims[d] = v
+		} else {
+			s += v // cn.dims is sorted for deterministic summation
+		}
 	}
-	var s float64
 	if e.scorer != nil {
 		for _, d := range e.allDims { // dimensions a node does not define count as zero
 			if _, ok := dims[d]; !ok {
@@ -363,10 +400,6 @@ func (e *Engine) evalNode(cn *cnode, vars map[string]any) nodeEval {
 			return nodeEval{outcome: trace.Error, err: fmt.Sprintf("scorer: %v", err)}
 		}
 		s = v
-	} else {
-		for _, d := range cn.dims { // sorted, so the float sum is deterministic
-			s += ws[d]
-		}
 	}
 	return nodeEval{outcome: trace.Eligible, weights: ws, score: s}
 }
@@ -409,6 +442,7 @@ type run struct {
 	edgeSeen map[edgeKey]bool
 	warnings map[string]bool
 	onPath   map[string]bool
+	writes   map[string]int // number of ancestors writing each fact
 }
 
 // Evaluate runs the facts through the graph. Facts are coerced to the declared
@@ -433,11 +467,14 @@ func (e *Engine) Evaluate(ctx context.Context, facts map[string]any) (*Result, e
 		warnings: map[string]bool{},
 		onPath:   map[string]bool{},
 	}
+	if e.hasEffects {
+		r.writes = make(map[string]int)
+	}
 	for _, id := range e.order {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ev := e.evalNode(e.nodes[id], vars)
+		ev := e.evalNode(e.nodes[id], vars, true)
 		r.base[id] = ev
 		tn := &trace.Node{ID: id, Outcome: ev.outcome, Error: ev.err, Weights: ev.weights}
 		if ev.outcome == trace.Eligible {
@@ -526,10 +563,13 @@ func (r *run) edgeOn(ed *cedge, vars map[string]any) bool {
 // node already on the path, and still score at least min_score after boosts.
 func (r *run) admit(id string, vars map[string]any) (ev nodeEval, score, boost float64, ok bool) {
 	e := r.e
-	if e.hasEffects {
-		ev = e.evalNode(e.nodes[id], vars) // facts differ per path
-	} else {
-		ev = r.base[id]
+	cn := e.nodes[id]
+	ev = r.base[id]
+	for _, fact := range cn.inputs {
+		if r.writes[fact] > 0 {
+			ev = e.evalNode(cn, vars, false)
+			break
+		}
 	}
 	if ev.outcome != trace.Eligible {
 		return ev, 0, 0, false
@@ -611,6 +651,9 @@ func (r *run) expand(id string, _ nodeEval, score, boost float64, depth int, a a
 
 	if depth < e.settings.MaxDepth {
 		r.onPath[id] = true
+		for _, ef := range cn.effects {
+			r.writes[ef.fact]++
+		}
 		for _, ed := range e.next[id] {
 			to := ed.e.To
 			if r.onPath[to] || !r.edgeOn(ed, post) {
@@ -623,6 +666,9 @@ func (r *run) expand(id string, _ nodeEval, score, boost float64, depth int, a a
 			if c := r.expand(to, ev2, sc2, b2, depth+1, a, ed.w, post); c != nil {
 				t.Children = append(t.Children, c)
 			}
+		}
+		for _, ef := range cn.effects {
+			r.writes[ef.fact]--
 		}
 		delete(r.onPath, id)
 		sortTrees(t.Children)

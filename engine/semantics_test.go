@@ -309,3 +309,56 @@ func TestCancelledContext(t *testing.T) {
 		t.Fatal("want error")
 	}
 }
+
+func TestOverlappingEffectsAndWeightSetInputs(t *testing.T) {
+	// Traversal visits "b" before "z". Leaving b must restore a's write
+	// to x for the direct a -> z branch, then restore the original for c.
+	e := compile(t, &graph.Document{
+		Name: "g", Version: "1", Schema: map[string]string{"x": "int"},
+		Scorer: "v * 2.0", Settings: graph.Settings{DepthDiscount: 1},
+		Nodes: []graph.Node{
+			{ID: "a", Effects: map[string]string{"x": "10"}, Weights: w("v", "1")},
+			{ID: "b", Effects: map[string]string{"x": "x + 1"}, Weights: w("v", "1")},
+			nd("c", true, "1"), nd("z", false, "1"),
+		},
+		Edges: []graph.Edge{next("a", "b"), next("b", "z"), next("a", "z"), next("c", "z")},
+	})
+	tuned, err := e.WithWeightSet(&graph.WeightSet{
+		Graph: "g", Name: "tuned", Version: "1",
+		Overrides: map[string]map[string]graph.Weight{"z": w("v", "x")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		eng  *engine.Engine
+		want []float64
+	}{
+		{tuned, []float64{26, 22, 6}},
+		{e, []float64{6, 4, 4}},
+	} {
+		r := eval(t, tc.eng, map[string]any{"x": 2})
+		var got []float64
+		for _, p := range r.Paths {
+			got = append(got, p.Score)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("path scores = %v, want %v", got, tc.want)
+		}
+	}
+}
+
+func TestEffectsSupplyMissingFactInsideComprehension(t *testing.T) {
+	e := compile(t, &graph.Document{
+		Name: "g", Version: "1", Schema: map[string]string{"x": "int"},
+		Nodes: []graph.Node{
+			{ID: "set", Effects: map[string]string{"x": "2"}},
+			{ID: "check", AppliesWhen: "[1, 2].exists(i, i == x)"},
+		},
+		Edges: []graph.Edge{next("set", "check")},
+	})
+	r := eval(t, e, nil)
+	if !hasPath(r, "set", "check") || r.Trace.Nodes[0].Outcome != trace.Error {
+		t.Fatalf("paths = %v, trace = %+v", pathsOf(r), r.Trace)
+	}
+}

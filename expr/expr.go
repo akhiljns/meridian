@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"cel.dev/cel-go/cel"
@@ -76,9 +77,31 @@ const (
 
 // Program is a compiled, type-checked expression.
 type Program struct {
-	prg  cel.Program
-	kind Kind
-	src  string
+	prg   cel.Program
+	kind  Kind
+	src   string
+	facts []string
+}
+
+// FactNames returns a conservative list of schema names referenced by the
+// checked expression. A comprehension variable may shadow a fact of the same name.
+func (p *Program) FactNames() []string {
+	return slices.Clone(p.facts)
+}
+
+func (e *Env) program(ast *cel.Ast, src string, kind Kind) (*Program, error) {
+	prg, err := e.env.Program(ast)
+	if err != nil {
+		return nil, err
+	}
+	var facts []string
+	for _, ref := range ast.NativeRep().ReferenceMap() {
+		if _, ok := e.schema[ref.Name]; ok {
+			facts = append(facts, ref.Name)
+		}
+	}
+	slices.Sort(facts)
+	return &Program{prg: prg, kind: kind, src: src, facts: slices.Compact(facts)}, nil
 }
 
 // Compile parses and type-checks src against the schema.
@@ -99,11 +122,7 @@ func (e *Env) Compile(src string, kind Kind) (*Program, error) {
 		want := map[Kind]string{Bool: "bool", Number: "number"}[kind]
 		return nil, fmt.Errorf("expression %q has type %s, want %s", src, ot, want)
 	}
-	prg, err := e.env.Program(ast)
-	if err != nil {
-		return nil, err
-	}
-	return &Program{prg: prg, kind: kind, src: src}, nil
+	return e.program(ast, src, kind)
 }
 
 // EvalBool evaluates a Bool program.
@@ -253,11 +272,7 @@ func (e *Env) CompileAs(src, typeName string) (*Program, error) {
 	if ot := ast.OutputType(); !ot.IsExactType(cel.StringType) && !ot.IsExactType(cel.DynType) {
 		return nil, fmt.Errorf("expression %q has type %s, want string", src, ot)
 	}
-	prg, err := e.env.Program(ast)
-	if err != nil {
-		return nil, err
-	}
-	return &Program{prg: prg, kind: -1, src: src}, nil
+	return e.program(ast, src, kind)
 }
 
 func (e *Env) requireType(src string, want *cel.Type) error {

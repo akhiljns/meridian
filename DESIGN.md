@@ -46,6 +46,8 @@ Expressions are CEL (`cel.dev/cel-go`): typed, non-Turing-complete, deterministi
 
 A node may declare `effects`: fact name to a CEL expression, predicting how the facts change if the node is taken. All expressions read the pre-state and are applied together. Later nodes, edge conditions and requirements on that path see the changed facts, which is how "apply for a card" can become possible after "clear overdue". Only int, double, bool and string facts can change. The caller's facts are never modified, and each path has its own state.
 
+The compiler records which facts each node's condition and weights may read, including weight set overrides. Each evaluation tracks how many ancestors wrote each fact. It reuses the initial node evaluation when none of its inputs were written on the current path. Requirements, exclusions, boosts and effects still run per path.
+
 ### Path scores
 
 Each step contributes `depth_discount^depth * edge_weight * node_score`. `settings.aggregate` combines contributions: `sum` (default), `max` or `mean`.
