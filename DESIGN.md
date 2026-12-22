@@ -55,8 +55,10 @@ Each step contributes `depth_discount^depth * edge_weight * node_score`. `settin
 1. Compile once into an immutable snapshot. Every expression is checked here.
 2. Score every node against the initial facts (for the trace).
 3. Roots: nodes that are `entry` or have no incoming `next`, and that pass admission.
-4. Expand each root depth-first along `next` edges, bounded by `max_depth` and `beam_width`. A node joins a path only if it applies, its requirements hold, nothing on the path excludes it, and it still scores at least `min_score` after boosts. A node appears at most once per path.
-5. Sort by best path score, ties by id, and return the forest, ranked paths, the "next" list and the trace.
+4. Expand each root depth-first along `next` edges up to `max_depth`. A node joins a path only if it applies, its requirements hold, nothing on the path excludes it, and it still scores at least `min_score` after boosts. A node appears at most once per path. After expanding the children, keep the best `beam_width` subtrees.
+5. Sort roots and siblings by best path score, breaking ties by id. Mark every retained node as reached and count the leaves. Return the forest, ranked paths, the "next" list and the trace.
+
+When `max_paths` is at most a quarter of the leaf count, path collection keeps only that many candidates. Once full, a heap exposes the lowest retained score. Each subtree's `Best` bounds every leaf below it, even when an intermediate step scores higher than its descendants. Path collection skips a subtree and its remaining siblings only when that bound falls strictly below the cutoff. Equal scores still compete by slash-joined path ids, with traversal order breaking identical keys. With a higher limit, or if any path score is NaN, it sorts every leaf and truncates the list.
 
 A failing expression (for example a missing fact) drops that node, edge or effect and is recorded in the trace; a wrongly typed fact fails the evaluation. Node outcomes in the trace describe the initial facts; with effects, a node can still be reached later in a path.
 

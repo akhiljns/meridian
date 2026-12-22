@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 
 	"github.com/akhiljns/meridian/expr"
 	"github.com/akhiljns/meridian/graph"
@@ -467,11 +466,18 @@ func (e *Engine) Evaluate(ctx context.Context, facts map[string]any) (*Result, e
 		return nil, err
 	}
 	sortTrees(forest)
+	leaves := 0
+	hasNaN := false
 	var mark func(ts []*TreeNode)
 	mark = func(ts []*TreeNode) {
 		for _, t := range ts {
 			r.trNode[t.ID].Reached = true
-			mark(t.Children)
+			hasNaN = hasNaN || math.IsNaN(t.PathScore)
+			if len(t.Children) == 0 {
+				leaves++
+			} else {
+				mark(t.Children)
+			}
 		}
 	}
 	mark(forest) // after beam truncation, so cut nodes stay unreached
@@ -483,7 +489,7 @@ func (e *Engine) Evaluate(ctx context.Context, facts map[string]any) (*Result, e
 		WeightSet:  e.ws,
 		InputsHash: inputs,
 		Forest:     forest,
-		Paths:      e.collectPaths(forest),
+		Paths:      e.collectPaths(forest, leaves, hasNaN),
 	}
 	for _, t := range forest {
 		res.Next = append(res.Next, NodeRef{ID: t.ID, Score: t.Score, Best: t.Best})
@@ -643,32 +649,4 @@ func sortTrees(ts []*TreeNode) {
 		}
 		return ts[i].ID < ts[j].ID
 	})
-}
-
-func (e *Engine) collectPaths(forest []*TreeNode) []Path {
-	var paths []Path
-	var walk func(t *TreeNode, prefix []string)
-	walk = func(t *TreeNode, prefix []string) {
-		ids := append(append([]string(nil), prefix...), t.ID)
-		if len(t.Children) == 0 {
-			paths = append(paths, Path{IDs: ids, Score: t.PathScore})
-			return
-		}
-		for _, c := range t.Children {
-			walk(c, ids)
-		}
-	}
-	for _, t := range forest {
-		walk(t, nil)
-	}
-	sort.SliceStable(paths, func(i, j int) bool {
-		if paths[i].Score != paths[j].Score {
-			return paths[i].Score > paths[j].Score
-		}
-		return strings.Join(paths[i].IDs, "/") < strings.Join(paths[j].IDs, "/")
-	})
-	if len(paths) > e.settings.MaxPaths {
-		paths = paths[:e.settings.MaxPaths]
-	}
-	return paths
 }
